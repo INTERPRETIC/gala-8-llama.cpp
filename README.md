@@ -1,58 +1,73 @@
-# gala-8-llama.cpp
+# GALA-8 for llama.cpp
 
-llama.cpp patch that runs [GALA-8-GGUF](https://huggingface.co/InterpreticAI/GALA-8-GGUF), INTERPRETIC AI's long-context edition of Inkling 2 Mini, on 12 GB and 16 GB GPUs.
+Run [GALA-8-GGUF](https://huggingface.co/InterpreticAI/GALA-8-GGUF) on a single NVIDIA GPU. Choose **one** patch for a clean checkout of [llama.cpp at `53e4a1a`](https://github.com/ggml-org/llama.cpp/commit/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee). The patches are alternatives, not a series. Do not apply the original patch first.
 
-GALA-8 stores the full-attention KV cache as a compressed latent: 2.25 KiB per token instead of 18 KiB. Upstream llama.cpp already supports Inkling 2 Mini, but not this KV layout, so stock llama.cpp, LM Studio and Ollama cannot load GALA-8. This patch adds it.
+| GPU | Patch | `GPU` below | CMake CUDA architecture |
+|---|---|---|---|
+| RTX 3090 (24 GB) | [RTX 3090](patches/rtx3090.patch) | `3090` | `86` |
+| RTX 5090 (32 GB) | [RTX 5090](patches/rtx5090.patch) | `5090` | `120a` |
 
-## Requirements
+Both builds use the same GGUF files. Start with `GALA-8-Q2_K-IQ4NL.gguf` or `GALA-8-IQ2_S-MX4.gguf`. No weight conversion is required. The [original patch](gala8-llama.cpp.patch) and [its instructions](https://github.com/INTERPRETIC/gala-8-llama.cpp/blob/90022b42aef58c435ec7b4b00512b67d5f161dd4/README.md) remain available for existing installations.
 
-| | |
-|---|---|
-| llama.cpp base | [`ggml-org/llama.cpp@53e4a1a`](https://github.com/ggml-org/llama.cpp/commit/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee) |
-| Weights | [InterpreticAI/GALA-8-GGUF](https://huggingface.co/InterpreticAI/GALA-8-GGUF) |
-| Tested GPU | NVIDIA RTX 3090 (24 GB, SM86), CUDA 12.8 |
+## Build for your GPU
 
-## Build
+Use Linux, Bash, Git, curl, a C++ compiler, CMake, Ninja and the CUDA Toolkit. Both builds were tested with CUDA 13.2. For the RTX 5090, use a toolkit and CMake version that recognize `120a`. Check `nvcc --version` before building.
 
-```bash
-git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee
-curl -LO https://raw.githubusercontent.com/INTERPRETIC/gala-8-llama.cpp/main/gala8-llama.cpp.patch
-git apply gala8-llama.cpp.patch
-cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_QUANTS=all
-cmake --build build -j --target llama-server llama-cli llama-bench
-```
-
-## Run
+Set `GPU` on the first line. Run the commands in a new directory, using the same shell throughout.
 
 ```bash
-hf download InterpreticAI/GALA-8-GGUF --local-dir ~/models/GALA-8-GGUF
+GPU=3090  # Change to 5090 for the RTX 5090
+set -e
+case "$GPU" in
+  3090) ARCH=86 ;;
+  5090) ARCH=120a ;;
+  *) printf 'Choose 3090 or 5090.\n' >&2; exit 1 ;;
+esac
 
-./build/bin/llama-server \
-  -m ~/models/GALA-8-GGUF/GALA-8-Q2_K-IQ4NL.gguf \
-  --mmproj ~/models/GALA-8-GGUF/mmproj-GALA-8-F16.gguf \
-  -c 131072 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 --jinja \
-  --host 0.0.0.0 --port 8080
+BASE=53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee
+mkdir llama.cpp
+cd llama.cpp
+git init -q
+git fetch --depth=1 https://github.com/ggml-org/llama.cpp.git "$BASE"
+git checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$BASE"
+PATCH="rtx${GPU}.patch"
+curl -fsSL "https://raw.githubusercontent.com/INTERPRETIC/gala-8-llama.cpp/main/patches/$PATCH" -o "$PATCH"
+git apply --check "$PATCH"
+git apply "$PATCH"
+
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="$ARCH" -DGGML_CUDA_FA_QUANTS=all \
+  -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \
+  -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=OFF
+cmake --build build -j 4 --target llama-server llama-cli llama-bench
 ```
 
-`--mmproj` is only needed for image input. The server speaks the OpenAI-compatible API on port 8080.
+## Run a local server
 
-### KV cache modes
+If you already have the GGUF, skip the download and set `-m` to its path. Otherwise use the Hugging Face CLI to download just one file. Run from the patched `llama.cpp` directory.
 
-| Mode | How to enable | What it does |
-|---|---|---|
-| Default | nothing | Projects through the compressed latent, then uses llama.cpp's fused FlashAttention on a regular KV cache. Fastest decoding. |
-| Native latent KV | `LLAMA_INKLING2_NATIVE_MLA_KV=1` | Stores only the compressed latent in the KV cache (no V buffer for the full-attention layers). Smallest KV memory; use it for the longest contexts or for an F16 KV cache on a 16 GB GPU. |
+```bash
+hf download InterpreticAI/GALA-8-GGUF GALA-8-Q2_K-IQ4NL.gguf --local-dir models
 
-## What the patch changes
+GALA_SPARSE_PREFILL=1 ./build/bin/llama-server \
+  -m models/GALA-8-Q2_K-IQ4NL.gguf \
+  -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
+  -c 131072 -b 4096 -ub 4096 -np 1 --cache-ram 0 \
+  --host 127.0.0.1 --port 8080
+```
 
-| Area | Files |
-|---|---|
-| GGUF conversion and metadata (`kv_bottleneck_dims`, compressed-attention tensors) | `conversion/inkling2.py`, `gguf-py/gguf/constants.py`, `gguf-py/gguf/gguf_writer.py` |
-| Model loading and graph for the compressed KV layout | `src/llama-arch.{h,cpp}`, `src/llama-hparams.h`, `src/llama-model.h`, `src/models/inkling2.cpp`, `src/models/inkling2-loop.cpp`, `src/llama-graph.cpp` |
-| KV cache with latent-only storage | `src/llama-kv-cache.cpp` |
-| Keeps the compressed-attention tensors at full precision when quantizing | `src/llama-quant.cpp` |
-| Fixes tensor-name handling for split copies in `llama-imatrix` | `tools/imatrix/imatrix.cpp` |
+Open [the local interface](http://127.0.0.1:8080/) or check readiness from a second terminal with `curl -fsS http://127.0.0.1:8080/health`. The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`.
+
+### Long contexts and accuracy
+
+- Start at `-c 131072`. For a single sequence with sufficient free VRAM, try `-c 1048576`. The limit includes both input and generated tokens. A full window leaves little spare VRAM on the RTX 3090. Reduce `-c` if allocation fails.
+- **Sparse prefill** is enabled by default in both GPU patches. It is an approximation for long inputs. Later tokens in the same input chunk can affect earlier positions, so results can depend on chunk boundaries. Do not assume identical prefix states when reusing a cache.
+- **Dense prefill:** change `GALA_SPARSE_PREFILL=1` to `GALA_SPARSE_PREFILL=0` and restart the server for prefix-sensitive workloads or perplexity evaluation. This bypasses sparse selection without disabling compressed KV storage. Long inputs take longer to process.
+- On the RTX 5090, add `GALA_NVFP4=0` before the executable to disable NVFP4 acceleration independently of the prefill setting. On the RTX 3090, the corresponding INT4 acceleration switch is `GGML_CUDA_INT4_TC=0`.
+
+To switch GPUs or return to the original patch, start with a separate clean checkout at the pinned revision and build again. Do not reuse a build directory from another patch.
 
 ## License
 
