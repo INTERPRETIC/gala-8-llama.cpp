@@ -19,7 +19,7 @@ git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout 53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee
 curl -LO https://raw.githubusercontent.com/INTERPRETIC/gala-8-llama.cpp/main/gala8-llama.cpp.patch
 git apply gala8-llama.cpp.patch
-cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON
+cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_QUANTS=all
 cmake --build build -j --target llama-server llama-cli llama-bench
 ```
 
