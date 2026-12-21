@@ -1,6 +1,6 @@
 # GALA-8 for llama.cpp
 
-Run [GALA-8-GGUF](https://huggingface.co/InterpreticAI/GALA-8-GGUF) on a single NVIDIA GPU. Choose **one** patch for a clean checkout of [llama.cpp at `53e4a1a`](https://github.com/ggml-org/llama.cpp/commit/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee). The patches are alternatives, not a series. Do not apply the original patch first.
+Run [GALA-8-GGUF](https://huggingface.co/InterpreticAI/GALA-8-GGUF) on a single NVIDIA GPU or an AMD Ryzen AI Max (Strix Halo) system. Choose **one** patch for a clean checkout of [llama.cpp at `53e4a1a`](https://github.com/ggml-org/llama.cpp/commit/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee). The patches are alternatives, not a series. Do not apply the original patch first.
 
 | GPU | Patch | `GPU` below | CMake CUDA architecture |
 |---|---|---|---|
@@ -66,6 +66,21 @@ Open [the local interface](http://127.0.0.1:8080/) or check readiness from a sec
 - **Sparse prefill** is enabled by default in both GPU patches. It is an approximation for long inputs. Later tokens in the same input chunk can affect earlier positions, so results can depend on chunk boundaries. Do not assume identical prefix states when reusing a cache.
 - **Dense prefill:** change `GALA_SPARSE_PREFILL=1` to `GALA_SPARSE_PREFILL=0` and restart the server for prefix-sensitive workloads or perplexity evaluation. This bypasses sparse selection without disabling compressed KV storage. Long inputs take longer to process.
 - On the RTX 5090, add `GALA_NVFP4=0` before the executable to disable NVFP4 acceleration independently of the prefill setting. On the RTX 3090, the corresponding INT4 acceleration switch is `GGML_CUDA_INT4_TC=0`.
+
+## AMD Ryzen AI Max (Strix Halo)
+
+The RTX 3090 patch also builds with ROCm for `gfx1151`. Use ROCm instead of the CUDA Toolkit. Run the build steps above with `GPU=3090`, but replace the two `cmake` commands with:
+
+```bash
+HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 \
+  -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \
+  -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=OFF
+cmake --build build -j 8 --target llama-server llama-cli llama-bench
+```
+
+Run the server with the same command as above. `GALA-8-Q8_0.gguf` fits comfortably in unified memory and is the recommended file on this platform.
 
 To switch GPUs or return to the original patch, start with a separate clean checkout at the pinned revision and build again. Do not reuse a build directory from another patch.
 

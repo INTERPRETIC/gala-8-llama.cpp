@@ -183,10 +183,10 @@ index 24d8518..05c7cd9 100644
              return n;
 diff --git a/ggml/src/ggml-cuda/gala_attn.cu b/ggml/src/ggml-cuda/gala_attn.cu
 new file mode 100644
-index 0000000..4d16686
+index 0000000..da960bf
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gala_attn.cu
-@@ -0,0 +1,2747 @@
+@@ -0,0 +1,3560 @@
 +#include "gala_attn.cuh"
 +#include "common.cuh"
 +#include "ggml-impl.h"
@@ -194,10 +194,12 @@ index 0000000..4d16686
 +#include <cuda_fp16.h>
 +#include <cuda_fp8.h>
 +#include <algorithm>
++#include <climits>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstring>
 +#include <mutex>
++#include <vector>
 +
 +// ============================================================================
 +// GALA-8 SM120 Blackwell Attention & 2.25 KiB/tok Packed Latent KV Kernels
@@ -324,6 +326,40 @@ index 0000000..4d16686
 +
 +static std::mutex       g_summary_mu;
 +static GalaBlockSummary g_summaries[GALA_MAX_VISITS];
++
++// Host state of the page-aligned causal sparse path, per visit.
++struct GalaCausalState {
++    int          last_end   = -1;
++    const void * cache      = nullptr;
++    bool         need_reset = true;
++};
++static GalaCausalState g_causal_state[GALA_MAX_VISITS];
++
++static bool gala_sparse_prefill_enabled();
++
++// GALA_SPARSE_CAUSAL_PAGE: 1 (default) routes each global page only from its own queries, 0 selects the legacy per-ubatch routing.
++static bool gala_sparse_causal_page_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("GALA_SPARSE_CAUSAL_PAGE");
++        return env == nullptr || std::atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++// GALA_SPARSE_PAGE_SIZE: page size in tokens (default 1024, multiple of 64).
++static int gala_sparse_page_size() {
++    static const int page = []() {
++        const char * env = std::getenv("GALA_SPARSE_PAGE_SIZE");
++        int v = env ? std::atoi(env) : 1024;
++        v = std::min(std::max(v, 64), 16384);
++        return (v / 64) * 64;
++    }();
++    return page;
++}
++
++static bool gala_causal_mode() {
++    return gala_sparse_prefill_enabled() && gala_sparse_causal_page_enabled();
++}
 +
 +// ============================================================================
 +// 1. LATENT KV WRITE: Exact 2.25 KiB/tok Packed INT4 + FP8 E4M3 + Block Summary
@@ -503,7 +539,8 @@ index 0000000..4d16686
 +            }
 +        }
 +        if (sm->means != nullptr && sm->d_c == d_c) {
-+            if (n_tokens < 64) {
++            // causal mode rebuilds summaries from the cache, so a write only marks its blocks stale
++            if (n_tokens < 64 || gala_causal_mode()) {
 +                gala_summary_invalidate_kernel<<<(n_tokens + 63) / 64, 64, 0, stream>>>(
 +                    (const int64_t *) k_idxs->data, sm->valid, n_tokens, sm->capacity);
 +            } else {
@@ -2377,8 +2414,19 @@ index 0000000..4d16686
 +    float         * __restrict__ O,
 +    float         * __restrict__ LSE,
 +    int n_q,
-+    float scale)
++    float scale,
++    int unsel_stride = 0,
++    int counts_stride = 0)
 +{
++    // blockIdx.z selects one of several independent query pages (z = 0 for a single batch)
++    const int pz = blockIdx.z;
++    Q          += (int64_t)pz * n_q * 24 * 128;
++    O          += (int64_t)pz * n_q * 24 * 128;
++    LSE        += (int64_t)pz * n_q * 24;
++    q_pos      += (int64_t)pz * n_q;
++    unsel_blks += (int64_t)pz * unsel_stride;
++    d_counts   += (int64_t)pz * counts_stride;
++
 +    const int n_unsel = d_counts[1];
 +    if (n_unsel <= 0) return;
 +
@@ -2615,6 +2663,433 @@ index 0000000..4d16686
 +    merge_row(valid1, row1, m1, l1, 1);
 +}
 +
++// ----------------------------------------------------------------------------
++// Page-aligned causal sparse prefill
++// ----------------------------------------------------------------------------
++
++// out[0]: nonzero if the ubatch is not one run of contiguous positions of one sequence stored at cell == pos
++// out[1]: first block with a stale summary, out[2]: position of the first query
++static __global__ void gala_causal_check_init_kernel(int32_t * out) {
++    out[0] = 0;
++    out[1] = INT_MAX;
++    out[2] = -1;
++}
++
++static __global__ void gala_causal_check_kernel(
++    const int32_t * __restrict__ q_pos,
++    const int32_t * __restrict__ q_seq,
++    const int32_t * __restrict__ k_pos,
++    const int64_t * __restrict__ k_seq,
++    const uint8_t * __restrict__ valid,
++    int32_t       * __restrict__ out,
++    int n_q,
++    int n_kv,
++    int n_blocks)
++{
++    const int32_t  p0   = q_pos[0];
++    const int32_t  s0   = q_seq[0];
++    const int64_t  end  = (int64_t) p0 + n_q;
++    const uint64_t sbit = 1ULL << (s0 & 63);
++
++    int bad = (p0 < 0 || end > n_kv || s0 < 0 || s0 > 63) ? 1 : 0;
++    int first_inv = INT_MAX;
++    const int n_iter = max(n_q, n_kv);
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_iter; i += gridDim.x * blockDim.x) {
++        if (i < n_q && (q_pos[i] != p0 + i || q_seq[i] != s0)) {
++            bad = 1;
++        }
++        if (i < n_kv && i < end && (k_pos[i] != i || ((uint64_t) k_seq[i] & sbit) == 0)) {
++            bad = 1;
++        }
++        if (i < n_blocks && valid[i] == 0 && i < first_inv) {
++            first_inv = i;
++        }
++    }
++    for (int off = 16; off >= 1; off >>= 1) {
++        bad |= __shfl_xor_sync(0xffffffff, bad, off);
++        first_inv = min(first_inv, __shfl_xor_sync(0xffffffff, first_inv, off));
++    }
++    if ((threadIdx.x & 31) == 0) {
++        if (bad) {
++            atomicOr(out + 0, 1);
++        }
++        if (first_inv != INT_MAX) {
++            atomicMin(out + 1, first_inv);
++        }
++    }
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++        out[2] = p0;
++    }
++}
++
++// Like gala_latent_unpack_f16_kernel, rows at or past lim are written as zero.
++template <int GROUP_SIZE>
++static __global__ void gala_latent_unpack_lim_f16_kernel(
++    const uint8_t * __restrict__ c_cache,
++    half          * __restrict__ c_f16,
++    int k0,
++    int size,
++    int lim,
++    int d_c,
++    int row_bytes)
++{
++    const int t = blockIdx.x;
++    const int g = blockIdx.y;
++    if (t >= size) return;
++    const int lane = threadIdx.x;
++    half2 v = __float2half2_rn(0.0f);
++    if (k0 + t < lim) {
++        const uint8_t * row = c_cache + (int64_t)(k0 + t) * row_bytes;
++        const float sc = gala_fp8_e4m3_to_f32(row[(d_c >> 1) + g]);
++        const uint8_t p = row[g * (GROUP_SIZE / 2) + lane];
++        v = __floats2half2_rn(((int)(p & 0xF) - 8) * sc, ((int)(p >> 4) - 8) * sc);
++    }
++    *reinterpret_cast<half2 *>(c_f16 + (int64_t)t * d_c + g * GROUP_SIZE + lane * 2) = v;
++}
++
++// Block summary from the packed cache only: mean latent and half range of the decompressed K.
++// The result does not depend on the order in which the rows were written.
++template <int GROUP_SIZE>
++static __global__ void gala_causal_block_stats_kernel(
++    const uint8_t * __restrict__ c_cache,
++    const half    * __restrict__ k_f16,   // [64 * n_blocks in chunk, 1024]
++    half          * __restrict__ means,
++    uint8_t       * __restrict__ radii,
++    uint8_t       * __restrict__ valid,
++    int b0,
++    int d_c,
++    int row_bytes)
++{
++    const int lb   = blockIdx.x;
++    const int b    = b0 + lb;
++    const int tile = blockIdx.y;
++    const int tid  = threadIdx.x;
++    const int n_c_tiles = d_c >> 7;
++
++    if (tile < n_c_tiles) {
++        const int d        = tile * 128 + tid;
++        const int g        = (GROUP_SIZE == 128) ? (d >> 7) : (d >> 6);
++        const int half_dc  = d_c >> 1;
++        const int byte_idx = d >> 1;
++        const int shift    = (d & 1) ? 4 : 0;
++        float sum = 0.0f;
++        for (int i = 0; i < 64; ++i) {
++            const uint8_t * row = c_cache + (int64_t)(b * 64 + i) * row_bytes;
++            const float sc = gala_fp8_e4m3_to_f32(row[half_dc + g]);
++            const int q = (int)((row[byte_idx] >> shift) & 0xF) - 8;
++            sum += q * sc;
++        }
++        means[(int64_t)b * d_c + d] = __float2half(sum * (1.0f / 64.0f));
++        if (tile == 0 && tid == 0) {
++            valid[b] = 1;
++        }
++    } else {
++        const int h = tile - n_c_tiles;
++        float vmin = 1e30f, vmax = -1e30f;
++        for (int i = 0; i < 64; ++i) {
++            const float v = __half2float(k_f16[(int64_t)(lb * 64 + i) * 1024 + h * 128 + tid]);
++            vmin = fminf(vmin, v);
++            vmax = fmaxf(vmax, v);
++        }
++        radii[((int64_t)b * 8 + h) * 128 + tid] = gala_f32_to_fp8_e4m3(fminf((vmax - vmin) * 0.5f, 440.0f));
++    }
++}
++
++// Q mean and mean abs over n_sub sub-blocks of each page (blockIdx.z = page).
++static __global__ void gala_causal_q_stats_kernel(
++    const float * __restrict__ Q,
++    float       * __restrict__ q_mean,
++    float       * __restrict__ q_abs,
++    int page_size,
++    int n_sub)
++{
++    const int s  = blockIdx.x;
++    const int h  = blockIdx.y;
++    const int pg = blockIdx.z;
++    const int d  = threadIdx.x;
++
++    const int sub_sz = (page_size + n_sub - 1) / n_sub;
++    const int t0 = pg * page_size + s * sub_sz;
++    const int t1 = pg * page_size + min(page_size, (s + 1) * sub_sz);
++    float sm = 0.0f, sa = 0.0f;
++    for (int t = t0; t < t1; ++t) {
++        const float v = Q[((int64_t)t * 24 + h) * 128 + d];
++        sm += v;
++        sa += fabsf(v);
++    }
++    const float inv = (t1 > t0) ? (1.0f / (float)(t1 - t0)) : 0.0f;
++    const int64_t o = (((int64_t)pg * n_sub + s) * 24 + h) * 128 + d;
++    q_mean[o] = sm * inv;
++    q_abs[o]  = sa * inv;
++}
++
++// Scores the far blocks [0, nb_p) of each page (blockIdx.y) from that page's own query stats only.
++// Page pg has far end far0 + pg * page_size. Types: 0 = not far, 1 = sink, 3 = far candidate.
++static __global__ void gala_causal_score_blocks_kernel(
++    const half    * __restrict__ kv_mean,
++    const uint8_t * __restrict__ radii,
++    const float   * __restrict__ q_mean,
++    const float   * __restrict__ q_abs,
++    uint8_t       * __restrict__ blk_type,
++    int32_t       * __restrict__ blk_maxpos,
++    float         * __restrict__ head_scores,
++    int nb_max,
++    int n_sub,
++    int far0,
++    int page_size,
++    int sink_blocks,
++    float scale)
++{
++    const int b    = blockIdx.x;
++    const int pg   = blockIdx.y;
++    const int tid  = threadIdx.x;
++    const int h_kv = tid >> 5;
++    const int lane = tid & 31;
++
++    const int nb_p = (far0 + pg * page_size) >> 6;
++    const uint8_t btype = (b >= nb_p) ? 0 : (b < sink_blocks ? 1 : 3);
++    if (tid == 0) {
++        blk_type[(int64_t)pg * nb_max + b] = btype;
++        if (pg == 0) {
++            blk_maxpos[b] = b * 64 + 63;
++        }
++    }
++    float * hs = head_scores + (int64_t)pg * 8 * nb_max;
++    if (btype != 3) {
++        if (lane == 0) hs[(int64_t)h_kv * nb_max + b] = -1e30f;
++        return;
++    }
++
++    const half2 * kh2 = reinterpret_cast<const half2 *>(kv_mean + (int64_t)b * 2048 + h_kv * 128) + lane * 2;
++    float2 k0 = __half22float2(kh2[0]), k1 = __half22float2(kh2[1]);
++    float km[4] = { k0.x, k0.y, k1.x, k1.y };
++
++    const uint8_t * rp = radii + ((int64_t)b * 8 + h_kv) * 128 + lane * 4;
++    float rd[4] = {
++        gala_fp8_e4m3_to_f32(rp[0]), gala_fp8_e4m3_to_f32(rp[1]),
++        gala_fp8_e4m3_to_f32(rp[2]), gala_fp8_e4m3_to_f32(rp[3])
++    };
++
++    constexpr float QUEST_BETA = 0.35f;
++    float best_sc = -1e30f;
++    for (int s = 0; s < n_sub; ++s) {
++        #pragma unroll
++        for (int g = 0; g < 3; ++g) {
++            const int h_q = h_kv * 3 + g;
++            const int64_t off = (((int64_t)pg * n_sub + s) * 24 + h_q) * 128 + lane * 4;
++            const float4 qm = *reinterpret_cast<const float4 *>(q_mean + off);
++            const float4 qa = *reinterpret_cast<const float4 *>(q_abs  + off);
++            float dot = (qm.x*km[0] + qm.y*km[1] + qm.z*km[2] + qm.w*km[3])
++                      + QUEST_BETA * (qa.x*rd[0] + qa.y*rd[1] + qa.z*rd[2] + qa.w*rd[3]);
++            #pragma unroll
++            for (int sh = 16; sh >= 1; sh >>= 1) {
++                dot += __shfl_xor_sync(0xffffffff, dot, sh);
++            }
++            best_sc = fmaxf(best_sc, dot * scale);
++        }
++    }
++    if (lane == 0) {
++        hs[(int64_t)h_kv * nb_max + b] = best_sc;
++    }
++}
++
++// Per page (blockIdx.x) top-k of the far blocks, same scoring as gala_sparse_select_topk_kernel.
++// Ties at the threshold go to the lowest block index, so the selection is deterministic.
++static __global__ void gala_causal_select_topk_kernel(
++    const float   * __restrict__ head_scores,
++    const uint8_t * __restrict__ blk_type,
++    uint32_t      * __restrict__ score_keys,
++    int32_t       * __restrict__ sel_blks,
++    int32_t       * __restrict__ unsel_blks,
++    int32_t       * __restrict__ d_counts,
++    int n_blocks,
++    int far_budget,
++    int max_sel_blks)
++{
++    const int pg = blockIdx.x;
++    head_scores += (int64_t)pg * 8 * n_blocks;
++    blk_type    += (int64_t)pg * n_blocks;
++    score_keys  += (int64_t)pg * n_blocks;
++    sel_blks    += (int64_t)pg * max_sel_blks;
++    unsel_blks  += (int64_t)pg * n_blocks;
++    d_counts    += pg * 2;
++
++    const int tid = threadIdx.x;
++    __shared__ float    s_hmax[8];
++    __shared__ float    s_red[32];
++    __shared__ uint32_t s_hist[256];
++    __shared__ uint32_t s_prefix;
++    __shared__ int      s_rem;
++    __shared__ int      s_far_total;
++    __shared__ int      s_tie_off;
++    __shared__ int      s_sel_off;
++    __shared__ int      s_unsel_off;
++    __shared__ int      s_warp_sel[32];
++    __shared__ int      s_warp_unsel[32];
++    __shared__ int      s_warp_tie[32];
++
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    for (int h = 0; h < 8; ++h) {
++        float mx = -1e30f;
++        for (int b = tid; b < n_blocks; b += 1024) {
++            float v = head_scores[(int64_t)h * n_blocks + b];
++            if (v > mx) mx = v;
++        }
++        for (int off = 16; off >= 1; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
++        if (lane == 0) s_red[warp] = mx;
++        __syncthreads();
++        if (warp == 0) {
++            float v = s_red[lane];
++            for (int off = 16; off >= 1; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
++            if (lane == 0) s_hmax[h] = (v > -1e29f) ? v : 0.0f;
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) s_far_total = 0;
++    __syncthreads();
++
++    int my_far = 0;
++    for (int b = tid; b < n_blocks; b += 1024) {
++        if (blk_type[b] == 3) {
++            float best = -1e30f;
++            #pragma unroll
++            for (int h = 0; h < 8; ++h) {
++                float sc = head_scores[(int64_t)h * n_blocks + b] - s_hmax[h];
++                if (sc > best) best = sc;
++            }
++            score_keys[b] = gala_float_to_ordered_u32(best);
++            my_far++;
++        } else {
++            score_keys[b] = 0u;
++        }
++    }
++    if (my_far) atomicAdd(&s_far_total, my_far);
++    __syncthreads();
++
++    if (tid == 0) {
++        s_prefix = 0u;
++        s_rem = far_budget;
++    }
++    __syncthreads();
++
++    if (s_far_total > far_budget && far_budget > 0) {
++        uint32_t mask = 0u;
++        for (int pass = 0; pass < 4; ++pass) {
++            const int shift = 24 - pass * 8;
++            if (tid < 256) s_hist[tid] = 0u;
++            __syncthreads();
++
++            const uint32_t cur_pref = s_prefix;
++            for (int b = tid; b < n_blocks; b += 1024) {
++                if (blk_type[b] == 3) {
++                    uint32_t k = score_keys[b];
++                    if ((k & mask) == cur_pref) {
++                        atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
++                    }
++                }
++            }
++            __syncthreads();
++
++            if (tid == 0) {
++                int rem = s_rem;
++                int chosen = 0;
++                for (int bin = 255; bin >= 0; --bin) {
++                    int cnt = (int)s_hist[bin];
++                    if (rem <= cnt) {
++                        chosen = bin;
++                        break;
++                    }
++                    rem -= cnt;
++                }
++                s_prefix = cur_pref | ((uint32_t)chosen << shift);
++                s_rem = rem;
++            }
++            __syncthreads();
++            mask |= (0xFFu << shift);
++        }
++    }
++
++    const uint32_t thresh = s_prefix;
++    const bool select_all_far = (s_far_total <= far_budget);
++    const int tie_take = s_rem;
++    if (tid == 0) {
++        s_tie_off = 0;
++        s_sel_off = 0;
++        s_unsel_off = 0;
++    }
++    __syncthreads();
++
++    const uint32_t lower_mask = (1u << lane) - 1u;
++    for (int base = 0; base < n_blocks; base += 1024) {
++        const int b = base + tid;
++        const uint8_t  bt = (b < n_blocks) ? blk_type[b] : 0;
++        const uint32_t k  = (bt == 3) ? score_keys[b] : 0u;
++        const bool is_tie = (bt == 3) && !select_all_far && (k == thresh);
++
++        const uint32_t mt = __ballot_sync(0xffffffff, is_tie);
++        if (lane == 0) s_warp_tie[warp] = __popc(mt);
++        __syncthreads();
++        if (tid == 0) {
++            int c = s_tie_off;
++            for (int w = 0; w < 32; ++w) {
++                const int n = s_warp_tie[w];
++                s_warp_tie[w] = c;
++                c += n;
++            }
++            s_tie_off = c;
++        }
++        __syncthreads();
++        const int tie_rank = s_warp_tie[warp] + __popc(mt & lower_mask);
++
++        bool is_s = false;
++        if (bt == 1) {
++            is_s = true;
++        } else if (bt == 3) {
++            is_s = select_all_far || (k > thresh) || (is_tie && tie_rank < tie_take);
++        }
++        const bool is_u = (bt == 3) && !is_s;
++
++        const uint32_t ms = __ballot_sync(0xffffffff, is_s);
++        const uint32_t mu = __ballot_sync(0xffffffff, is_u);
++        if (lane == 0) {
++            s_warp_sel[warp]   = __popc(ms);
++            s_warp_unsel[warp] = __popc(mu);
++        }
++        __syncthreads();
++
++        if (tid == 0) {
++            int cs = s_sel_off, cu = s_unsel_off;
++            for (int w = 0; w < 32; ++w) {
++                int ns = s_warp_sel[w], nu = s_warp_unsel[w];
++                s_warp_sel[w] = cs;
++                s_warp_unsel[w] = cu;
++                cs += ns;
++                cu += nu;
++            }
++            s_sel_off = cs;
++            s_unsel_off = cu;
++        }
++        __syncthreads();
++
++        if (is_s) {
++            int idx = s_warp_sel[warp] + __popc(ms & lower_mask);
++            if (idx < max_sel_blks) sel_blks[idx] = b;
++        }
++        if (is_u) {
++            int idx = s_warp_unsel[warp] + __popc(mu & lower_mask);
++            unsel_blks[idx] = b;
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        d_counts[0] = min(s_sel_off, max_sel_blks);
++        d_counts[1] = s_unsel_off;
++    }
++}
++
 +static void gala_latent_attn_dense_slice(
 +    ggml_backend_cuda_context & ctx,
 +    cudaStream_t stream,
@@ -2693,6 +3168,335 @@ index 0000000..4d16686
 +                n_q, sz, sz, nb1, nb2, 0, nb1, nb2, 0, scale, rel_extent);
 +        }
 +    }
++}
++
++// Page-aligned causal sparse prefill. Page p covers positions [p * PAGE, (p + 1) * PAGE).
++// A complete page with a long enough far region selects its far blocks from its own queries only
++// (keys before far_p = p_start - local_toks), then adds exact dense attention over [far_p, p_end).
++// Partial pages use exact dense attention over [0, slice_end).
++// Returns false if the ubatch must use the dense path.
++static bool gala_latent_attn_causal(
++    ggml_backend_cuda_context & ctx,
++    ggml_tensor * dst,
++    int n_tps,
++    int n_kv,
++    int d_c,
++    int group_size,
++    int row_bytes,
++    int visit_idx,
++    int far_budget,
++    int sink_blocks,
++    int local_toks,
++    float scale,
++    int rel_extent)
++{
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * c_cache = dst->src[1];
++    const ggml_tensor * w_ukv   = dst->src[2];
++    const ggml_tensor * R       = dst->src[3];
++    const ggml_tensor * W_rel   = dst->src[4];
++    const ggml_tensor * sinks   = dst->src[5];
++    const ggml_tensor * q_pos   = dst->src[6];
++    const ggml_tensor * k_pos   = dst->src[7];
++    const ggml_tensor * q_seq   = dst->src[8];
++    const ggml_tensor * k_seq   = dst->src[9];
++    cudaStream_t stream = ctx.stream();
++
++    const int PAGE       = gala_sparse_page_size();
++    const int n_sel_blks = sink_blocks + far_budget;
++
++    // no page of this ubatch can be sparse
++    const int p_hi = (n_kv / PAGE) * PAGE - PAGE;
++    if (n_tps < PAGE || p_hi - local_toks <= 64 * n_sel_blks || c_cache->view_offs != 0) {
++        return false;
++    }
++
++    const int n_blocks = n_kv / 64;
++    GalaBlockSummary * sm = &g_summaries[visit_idx];
++    {
++        std::lock_guard<std::mutex> lk(g_summary_mu);
++        sm->ensure(d_c, ((n_blocks + 1023) / 1024) * 1024, stream);
++    }
++
++    int32_t h_chk[3];
++    {
++        ggml_cuda_pool_alloc<int32_t> chk_buf(ctx.pool(), 4);
++        const int n_iter = std::max(n_tps, n_kv);
++        gala_causal_check_init_kernel<<<1, 1, 0, stream>>>(chk_buf.ptr);
++        gala_causal_check_kernel<<<std::min(1024, (n_iter + 255) / 256), 256, 0, stream>>>(
++            (const int32_t *) q_pos->data, (const int32_t *) q_seq->data,
++            (const int32_t *) k_pos->data, (const int64_t *) k_seq->data,
++            sm->valid, chk_buf.ptr, n_tps, n_kv, n_blocks);
++        CUDA_CHECK(cudaMemcpyAsync(h_chk, chk_buf.ptr, sizeof(h_chk), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
++
++    GalaCausalState & st = g_causal_state[visit_idx];
++    if (h_chk[0] != 0) {
++        std::lock_guard<std::mutex> lk(g_summary_mu);
++        st.last_end = -1;
++        return false;
++    }
++    const int past = h_chk[2];
++    const int end  = past + n_tps;
++
++    struct Slice {
++        int  qs;
++        int  qe;
++        int  p_end;
++        int  far_p;
++        bool sparse;
++    };
++    std::vector<Slice> slices;
++    slices.reserve(n_tps / PAGE + 2);
++    int first_sp = -1;
++    int n_sp     = 0;
++    for (int cur = past; cur < end; ) {
++        const int  p_start = (cur / PAGE) * PAGE;
++        const int  p_end   = std::min(end, p_start + PAGE);
++        const bool full    = (cur == p_start) && (p_end - p_start == PAGE);
++        const int  far_p   = (p_start > local_toks) ? ((p_start - local_toks) / 64) * 64 : 0;
++        const bool sp      = full && (far_p / 64 > n_sel_blks);
++        if (sp) {
++            if (first_sp < 0) first_sp = (int) slices.size();
++            n_sp++;
++        }
++        slices.push_back({ cur - past, p_end - past, p_end, far_p, sp });
++        cur = p_end;
++    }
++
++    // Stale summaries are found from the per-block valid flags. A jump in position or another cache
++    // (state load, other context) also drops all of them.
++    bool reset;
++    {
++        std::lock_guard<std::mutex> lk(g_summary_mu);
++        reset = st.need_reset || st.last_end != past || st.cache != c_cache->data;
++        st.last_end = end;
++        st.cache    = c_cache->data;
++        st.need_reset = (n_sp == 0) && reset;
++    }
++    if (n_sp == 0) {
++        return false;
++    }
++    if (reset) {
++        CUDA_CHECK(cudaMemsetAsync(sm->valid, 0, (size_t) sm->capacity, stream));
++    }
++
++    const int last_sp = first_sp + n_sp - 1;
++    const int max_nb  = slices[last_sp].far_p / 64;
++
++    cublasHandle_t cublas_h = ctx.cublas_handle();
++    CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
++    const float alpha = 1.0f, beta = 0.0f;
++    const half    * w_ukv_ptr = (const half *) w_ukv->data;
++    const uint8_t * c_ptr     = (const uint8_t *) c_cache->data;
++
++    // rebuild stale summaries of [lo, max_nb) in fixed aligned chunks so that each block always sees the same GEMM
++    const int lo = reset ? 0 : h_chk[1];
++    if (lo < max_nb) {
++        constexpr int CHB = 64;
++        ggml_cuda_pool_alloc<half> c_buf(ctx.pool(), (size_t) CHB * 64 * d_c);
++        ggml_cuda_pool_alloc<half> k_buf(ctx.pool(), (size_t) CHB * 64 * 1024);
++        for (int c0 = (lo / CHB) * CHB; c0 < max_nb; c0 += CHB) {
++            const int nb = std::min(CHB, max_nb - c0);
++            const dim3 ugrid(CHB * 64, d_c / group_size);
++            if (group_size == 128) {
++                gala_latent_unpack_lim_f16_kernel<128><<<ugrid, 64, 0, stream>>>(c_ptr, c_buf.ptr, c0 * 64, CHB * 64, n_kv, d_c, row_bytes);
++            } else {
++                gala_latent_unpack_lim_f16_kernel<64><<<ugrid, 32, 0, stream>>>(c_ptr, c_buf.ptr, c0 * 64, CHB * 64, n_kv, d_c, row_bytes);
++            }
++            CUBLAS_CHECK(cublasGemmEx(
++                cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                1024, CHB * 64, d_c,
++                &alpha,
++                w_ukv_ptr, CUDA_R_16F, d_c,
++                c_buf.ptr, CUDA_R_16F, d_c,
++                &beta,
++                k_buf.ptr, CUDA_R_16F, 1024,
++                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++            const dim3 sgrid(nb, d_c / 128 + 8);
++            if (group_size == 128) {
++                gala_causal_block_stats_kernel<128><<<sgrid, 128, 0, stream>>>(c_ptr, k_buf.ptr, sm->means, sm->radii, sm->valid, c0, d_c, row_bytes);
++            } else {
++                gala_causal_block_stats_kernel<64><<<sgrid, 128, 0, stream>>>(c_ptr, k_buf.ptr, sm->means, sm->radii, sm->valid, c0, d_c, row_bytes);
++            }
++        }
++    }
++
++    // decompressed block means, in fixed chunks of 1024 blocks
++    const int nb_kvm = ((max_nb + 1023) / 1024) * 1024;
++    ggml_cuda_pool_alloc<half> kv_mean_buf(ctx.pool(), (size_t) nb_kvm * 2048);
++    for (int c0 = 0; c0 < max_nb; c0 += 1024) {
++        CUBLAS_CHECK(cublasGemmEx(
++            cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++            2048, 1024, d_c,
++            &alpha,
++            w_ukv_ptr, CUDA_R_16F, d_c,
++            sm->means + (int64_t) c0 * d_c, CUDA_R_16F, d_c,
++            &beta,
++            kv_mean_buf.ptr + (int64_t) c0 * 2048, CUDA_R_16F, 2048,
++            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++    }
++
++    const float   * Q_ptr  = (const float *)   Q->data;
++    const float   * R_ptr  = (const float *)   R->data;
++    const float   * S_ptr  = (const float *)   sinks->data;
++    const float   * Wr_ptr = (const float *)   W_rel->data;
++    const int32_t * qp_ptr = (const int32_t *) q_pos->data;
++    const int32_t * qs_ptr = (const int32_t *) q_seq->data;
++    const int32_t * kp_ptr = (const int32_t *) k_pos->data;
++    const int64_t * ks_ptr = (const int64_t *) k_seq->data;
++    float         * O_ptr  = (float *)         dst->data;
++
++    auto run_dense = [&](int qs, int qe, int k_end) {
++        gala_latent_attn_dense_slice(
++            ctx, stream, c_ptr, w_ukv_ptr,
++            Q_ptr + (int64_t) qs * 24 * 128, R_ptr + (int64_t) qs * 24 * 16, Wr_ptr, S_ptr + (int64_t) qs * 24,
++            qp_ptr + qs, qs_ptr + qs, kp_ptr, ks_ptr,
++            O_ptr + (int64_t) qs * 24 * 128,
++            qe - qs, k_end, d_c, group_size, row_bytes, scale, rel_extent);
++    };
++
++    // leading partial page and complete pages with a short far region
++    if (first_sp > 0) {
++        run_dense(0, slices[first_sp].qs, slices[first_sp - 1].p_end);
++    }
++    // trailing partial page
++    if (last_sp + 1 < (int) slices.size()) {
++        run_dense(slices[last_sp + 1].qs, n_tps, slices.back().p_end);
++    }
++
++    // sparse pages, G pages per launch
++    const int G          = std::max(1, 2048 / PAGE);
++    const int ng_max     = std::min(G, n_sp);
++    const int n_sub      = std::max(1, (PAGE + 511) / 512);
++    const int n_sel_toks = n_sel_blks * 64;
++    const int n_loc      = local_toks + PAGE;
++    const bool use_mc    = gala_sparse_mc_enabled() != 0;
++
++    ggml_cuda_pool_alloc<float>    q_mean_buf(ctx.pool(), (size_t) ng_max * n_sub * 24 * 128);
++    ggml_cuda_pool_alloc<float>    q_abs_buf(ctx.pool(),  (size_t) ng_max * n_sub * 24 * 128);
++    ggml_cuda_pool_alloc<uint8_t>  blk_type_buf(ctx.pool(), (size_t) ng_max * max_nb);
++    ggml_cuda_pool_alloc<int32_t>  blk_maxpos_buf(ctx.pool(), max_nb);
++    ggml_cuda_pool_alloc<float>    head_scores_buf(ctx.pool(), (size_t) ng_max * 8 * max_nb);
++    ggml_cuda_pool_alloc<uint32_t> score_keys_buf(ctx.pool(), (size_t) ng_max * max_nb);
++    ggml_cuda_pool_alloc<int32_t>  sel_blks_buf(ctx.pool(), (size_t) ng_max * n_sel_blks);
++    ggml_cuda_pool_alloc<int32_t>  unsel_blks_buf(ctx.pool(), (size_t) ng_max * max_nb);
++    ggml_cuda_pool_alloc<int32_t>  counts_buf(ctx.pool(), (size_t) ng_max * 2);
++    ggml_cuda_pool_alloc<half>     c_buf(ctx.pool(), (size_t) std::max(n_sel_toks, n_loc) * d_c);
++    ggml_cuda_pool_alloc<half>     kv_sel_buf(ctx.pool(), (size_t) ng_max * n_sel_toks * 2048);
++    ggml_cuda_pool_alloc<half>     kv_loc_buf(ctx.pool(), (size_t) ng_max * n_loc * 2048);
++    ggml_cuda_pool_alloc<int32_t>  k_pos_sel_buf(ctx.pool(), (size_t) ng_max * n_sel_toks);
++    ggml_cuda_pool_alloc<int64_t>  k_seq_sel_buf(ctx.pool(), (size_t) ng_max * n_sel_toks);
++    ggml_cuda_pool_alloc<float>    lse_buf(ctx.pool(), (size_t) ng_max * PAGE * 24);
++
++    const int64_t nb1 = 128 * sizeof(half);
++    const int64_t nb2 = 2048 * sizeof(half);
++
++    for (int g0 = 0; g0 < n_sp; g0 += G) {
++        const int ng = std::min(G, n_sp - g0);
++        const Slice & s_first = slices[first_sp + g0];
++        const Slice & s_last  = slices[first_sp + g0 + ng - 1];
++        const int nb_max = s_last.far_p / 64;
++        const int far0   = s_first.far_p;
++        const int qs0    = s_first.qs;
++
++        const float   * Q_g  = Q_ptr  + (int64_t) qs0 * 24 * 128;
++        const float   * R_g  = R_ptr  + (int64_t) qs0 * 24 * 16;
++        const float   * S_g  = S_ptr  + (int64_t) qs0 * 24;
++        const int32_t * qp_g = qp_ptr + qs0;
++        const int32_t * qs_g = qs_ptr + qs0;
++        float         * O_g  = O_ptr  + (int64_t) qs0 * 24 * 128;
++
++        gala_causal_q_stats_kernel<<<dim3(n_sub, 24, ng), 128, 0, stream>>>(
++            Q_g, q_mean_buf.ptr, q_abs_buf.ptr, PAGE, n_sub);
++        gala_causal_score_blocks_kernel<<<dim3(nb_max, ng), 256, 0, stream>>>(
++            kv_mean_buf.ptr, sm->radii, q_mean_buf.ptr, q_abs_buf.ptr,
++            blk_type_buf.ptr, blk_maxpos_buf.ptr, head_scores_buf.ptr,
++            nb_max, n_sub, far0, PAGE, sink_blocks, scale);
++        gala_causal_select_topk_kernel<<<ng, 1024, 0, stream>>>(
++            head_scores_buf.ptr, blk_type_buf.ptr, score_keys_buf.ptr,
++            sel_blks_buf.ptr, unsel_blks_buf.ptr, counts_buf.ptr,
++            nb_max, far_budget, n_sel_blks);
++
++        for (int k = 0; k < ng; ++k) {
++            const dim3 sgrid(n_sel_toks, d_c / group_size);
++            if (group_size == 128) {
++                gala_latent_unpack_sel_f16_kernel<128><<<sgrid, 64, 0, stream>>>(
++                    c_ptr, kp_ptr, ks_ptr, sel_blks_buf.ptr + (int64_t) k * n_sel_blks, counts_buf.ptr + 2 * k,
++                    c_buf.ptr, k_pos_sel_buf.ptr + (int64_t) k * n_sel_toks, k_seq_sel_buf.ptr + (int64_t) k * n_sel_toks,
++                    nb_max, 0, n_sel_toks, d_c, row_bytes);
++            } else {
++                gala_latent_unpack_sel_f16_kernel<64><<<sgrid, 32, 0, stream>>>(
++                    c_ptr, kp_ptr, ks_ptr, sel_blks_buf.ptr + (int64_t) k * n_sel_blks, counts_buf.ptr + 2 * k,
++                    c_buf.ptr, k_pos_sel_buf.ptr + (int64_t) k * n_sel_toks, k_seq_sel_buf.ptr + (int64_t) k * n_sel_toks,
++                    nb_max, 0, n_sel_toks, d_c, row_bytes);
++            }
++            CUBLAS_CHECK(cublasGemmEx(
++                cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                2048, n_sel_toks, d_c,
++                &alpha,
++                w_ukv_ptr, CUDA_R_16F, d_c,
++                c_buf.ptr, CUDA_R_16F, d_c,
++                &beta,
++                kv_sel_buf.ptr + (int64_t) k * n_sel_toks * 2048, CUDA_R_16F, 2048,
++                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++
++            const int far_k = far0 + k * PAGE;
++            const dim3 lgrid(n_loc, d_c / group_size);
++            if (group_size == 128) {
++                gala_latent_unpack_f16_kernel<128><<<lgrid, 64, 0, stream>>>(c_ptr, c_buf.ptr, far_k, n_loc, d_c, row_bytes);
++            } else {
++                gala_latent_unpack_f16_kernel<64><<<lgrid, 32, 0, stream>>>(c_ptr, c_buf.ptr, far_k, n_loc, d_c, row_bytes);
++            }
++            CUBLAS_CHECK(cublasGemmEx(
++                cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                2048, n_loc, d_c,
++                &alpha,
++                w_ukv_ptr, CUDA_R_16F, d_c,
++                c_buf.ptr, CUDA_R_16F, d_c,
++                &beta,
++                kv_loc_buf.ptr + (int64_t) k * n_loc * 2048, CUDA_R_16F, 2048,
++                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++        }
++
++        const dim3 fgrid(PAGE / 64, GALA_N_HEAD_KV, ng);
++
++        // far: sinks + selected far blocks, writes O and LSE
++        {
++            const uint8_t * K_ptr = (const uint8_t *) kv_sel_buf.ptr;
++            const uint8_t * V_ptr = (const uint8_t *) (kv_sel_buf.ptr + 1024);
++            const int64_t nb3 = (int64_t) n_sel_toks * 2048 * sizeof(half);
++            gala_rel_fattn_prefill_kernel<GALA_KV_F16, 0, false, true><<<fgrid, 384, 0, stream>>>(
++                Q_g, K_ptr, V_ptr, R_g, Wr_ptr, S_g,
++                qp_g, k_pos_sel_buf.ptr, qs_g, k_seq_sel_buf.ptr,
++                O_g, lse_buf.ptr,
++                PAGE, n_sel_toks, n_sel_toks, nb1, nb2, nb3, nb1, nb2, nb3, scale, rel_extent);
++        }
++        // exact local window [far_p, p_end), merged into O and LSE
++        {
++            const uint8_t * K_ptr = (const uint8_t *) kv_loc_buf.ptr;
++            const uint8_t * V_ptr = (const uint8_t *) (kv_loc_buf.ptr + 1024);
++            const int64_t nb3 = (int64_t) n_loc * 2048 * sizeof(half);
++            gala_rel_fattn_prefill_kernel<GALA_KV_F16, 0, true, true><<<fgrid, 384, 0, stream>>>(
++                Q_g, K_ptr, V_ptr, R_g, Wr_ptr, S_g,
++                qp_g, kp_ptr + far0, qs_g, ks_ptr + far0,
++                O_g, lse_buf.ptr,
++                PAGE, n_loc, PAGE, nb1, nb2, nb3, nb1, nb2, nb3, scale, rel_extent);
++        }
++        // block means of the far blocks that were not selected (last, it does not update LSE)
++        if (use_mc) {
++            gala_sparse_mc_merge_kernel<<<fgrid, 384, 0, stream>>>(
++                Q_g, kv_mean_buf.ptr, unsel_blks_buf.ptr, blk_maxpos_buf.ptr,
++                counts_buf.ptr, qp_g, O_g, lse_buf.ptr, PAGE, scale, nb_max, 2);
++        }
++    }
++    return true;
++}
++
++// Prefill nodes of the causal sparse path read positions on the host, so they cannot be replayed from a CUDA graph.
++bool ggml_cuda_latent_attn_graph_safe(const ggml_tensor * dst) {
++    return !(gala_causal_mode() && dst->src[0]->ne[2] > 1);
 +}
 +
 +void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2774,7 +3578,16 @@ index 0000000..4d16686
 +    const int max_sel_blks = SINK_BLOCKS + far_budget + (LOCAL_TOKS + n_tps + 127) / 64 + 4;
 +    const int n_sel_max  = std::min(n_kv, max_sel_blks * 64 + tail_rem);
 +
-+    const bool can_sparse = gala_sparse_prefill_enabled()
++    if (gala_causal_mode()) {
++        if (n_stream == 1 && visit_idx >= 0 && visit_idx < GALA_MAX_VISITS &&
++            gala_latent_attn_causal(ctx, dst, n_tps, n_kv, d_c, group_size, row_bytes, visit_idx,
++                                    far_budget, SINK_BLOCKS, LOCAL_TOKS, scale, rel_extent)) {
++            return;
++        }
++    }
++
++    const bool can_sparse = !gala_causal_mode()
++                         && gala_sparse_prefill_enabled()
 +                         && n_stream == 1
 +                         && n_tps > DENSE_LAST_Q
 +                         && visit_idx >= 0 && visit_idx < GALA_MAX_VISITS
@@ -2936,10 +3749,10 @@ index 0000000..4d16686
 +}
 diff --git a/ggml/src/ggml-cuda/gala_attn.cuh b/ggml/src/ggml-cuda/gala_attn.cuh
 new file mode 100644
-index 0000000..91ea3b9
+index 0000000..1ecbcb0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gala_attn.cuh
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,8 @@
 +#pragma once
 +
 +#include "common-context.cuh"
@@ -2947,6 +3760,7 @@ index 0000000..91ea3b9
 +void ggml_cuda_op_latent_kv_write(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +void ggml_cuda_op_rel_fattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++bool ggml_cuda_latent_attn_graph_safe(const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/gala_nvfp4_gemm.cu b/ggml/src/ggml-cuda/gala_nvfp4_gemm.cu
 new file mode 100644
 index 0000000..02dbb3d
@@ -5311,7 +6125,7 @@ index 0000000..afbc6ea
 +bool ggml_cuda_gala_nvfp4_enabled();
 +void ggml_cuda_gala_nvfp4_invalidate_act_cache(const ggml_tensor * written = nullptr);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e57a2c3..75b8d83 100644
+index e57a2c3..3b0b0a0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -53,6 +53,8 @@
@@ -5350,7 +6164,19 @@ index e57a2c3..75b8d83 100644
          case GGML_OP_CUSTOM:
              if (!ggml_cuda_op_internal(ctx, dst)) {
                  return false;
-@@ -2762,6 +2777,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2477,6 +2492,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             continue;
+         }
+ 
++        if (node->op == GGML_OP_LATENT_ATTN && !ggml_cuda_latent_attn_graph_safe(node)) {
++            // the sparse prefill path reads query positions on the host
++            use_cuda_graph = false;
++        }
++
+         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+         if (node->op == GGML_OP_MUL_MAT_ID) {
+             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+@@ -2762,6 +2782,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  stream_ctx.concurrent_events.clear();
              }
  
@@ -5358,7 +6184,7 @@ index e57a2c3..75b8d83 100644
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
  #ifdef USE_CUDA_GRAPH
-@@ -2823,6 +2839,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2823,6 +2844,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  }
  
                  if (nodes_to_skip != 0) {
@@ -5368,7 +6194,7 @@ index e57a2c3..75b8d83 100644
  #ifdef GGML_CUDA_DEBUG
                      const int last_fused = i + nodes_to_skip;
                      GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
-@@ -4094,6 +4113,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4094,6 +4118,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
